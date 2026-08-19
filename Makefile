@@ -1,41 +1,17 @@
-# Compilador e flags
-CXX = g++
-CXXFLAGS = -O3 -std=c++17 -Iincludes
+INCLUDES = headers
+LIB = lib
+TARGET = program.c zip.c cJSON.c
 
-# Caminho de compilação (path atual)
-COMPILE_DIR := $(shell pwd)
-CXXFLAGS += -DCOMPILE_DIR="\"$(COMPILE_DIR)\""
-
-# Executável final
-NAME = matrix
-
-# Diretórios
-OBJ_DIR = build
-
-# Fontes na raiz
-SRCS = $(wildcard *.cpp)
-
-# Transforma foo.cpp → build/foo.o
-OBJS = $(patsubst %.cpp, $(OBJ_DIR)/%.o, $(SRCS))
-
-# Bibliotecas externas (Raylib + Linux)
-LIBS = -lraylib -lGL -lm -lpthread -ldl -lrt -lX11
-
-.PHONY: all clean run
-
-all: $(NAME)
-
-# Linkagem
-$(NAME): $(OBJS)
-	$(CXX) $(CXXFLAGS) -o $@ $^ $(LIBS)
-
-# Compilação de cada .cpp → build/.o
-$(OBJ_DIR)/%.o: %.cpp
-	@mkdir -p $(OBJ_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-run: $(NAME)
-	./$(NAME)
-
+comp: $(TARGET)
+	gcc -I$(INCLUDES) -L$(LIB) -O3 -o run $(TARGET) -Wall -llplibs -lm
+comprun: $(TARGET)
+	gcc -I$(INCLUDES) -L$(LIB) -O3 -o run $(TARGET) -Wall -llplibs -lm
+	./run
+debug: $(TARGET)
+	gcc -DSEED=123456789 -DEXPORT_MATRIX=1 -g -I$(INCLUDES) -L$(LIB) -O0 -fsanitize=address -o run $(TARGET).c -Wall -llplibs -lm
+	./run
+plot: $(TARGET)
+	gcc -DFORCE_SEED=123456789 -DPLOT=1 -I$(INCLUDES) -L$(LIB) -O3 -o run $(TARGET) -Wall -llplibs -lm
+	./run | gnuplot
 clean:
-	rm -rf $(OBJ_DIR) $(NAME)
+	rm -f run
