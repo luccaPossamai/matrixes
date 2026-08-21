@@ -25,14 +25,26 @@ typedef struct {
     bool debug;
 } Parameters;
 
+typedef struct {
+    int value;
+    int r, g, b;
+} PaletteColor;
+
 Parameters parseArguments(int argc, char* argv[]) {
 
-    Parameters p = {.L = -1, .frameRate = 0, .catalog = false, .remove = true, .debug = false};
+    Parameters p = {.L = -1,
+                    .palette = "default",
+                    .frameRate = 0,
+                    .catalog = false,
+                    .remove = true,
+                    .debug = false};
 
     for (int i = 1; i < argc - 1; i++) {
 
         if (strcmp(argv[i], "-L") == 0 && i + 1 < argc) {
             p.L = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "-P") == 0 && i + 1 < argc) {
+            p.palette = argv[++i];
         } else if (strcmp(argv[i], "-G") == 0 && i + 1 < argc) {
             p.frameRate = atoi(argv[++i]);
         } else if (strcmp(argv[i], "-C") == 0 && i + 1 < argc) {
@@ -50,8 +62,19 @@ Parameters parseArguments(int argc, char* argv[]) {
     return p;
 }
 
+PaletteColor createColor(int value, int colorDec) {
+    return (PaletteColor){.value = value,
+                          .r = (colorDec >> 16) & 0xFF,
+                          .g = (colorDec >> 8) & 0xFF,
+                          .b = colorDec & 0xFF};
+}
+
 void printParameters(const Parameters params) {
-    // printf("L = %d\n", params.L);
+
+    printf("L: %d\n", params.L);
+    printf("Palette: %s\n", params.palette);
+    printf("Export Gif: %s (%d)\n", params.frameRate > 0 ? "true" : "false", params.frameRate);
+    printf("Maintain files: %s\n", params.remove ? "false" : "true");
 }
 
 void cleanPixelMatrix();
@@ -61,7 +84,8 @@ int countLines(FILE*);
 int readLine();
 void createGif(const char*);
 void fitLengthSize();
-char* readConfigFile();
+cJSON* readConfigFile();
+int readPalette(cJSON*);
 int createDefaultConfigFile();
 
 char path[PATH_MAX];
@@ -70,6 +94,8 @@ FILE *matrixFile, *scripFile;
 unsigned char* pixels;
 Parameters p;
 
+PaletteColor palette[100];
+int paletteSize = 0;
 int main(int argc, char** argv) {
 
     snprintf(path, sizeof(path), "%s/.config/matrix", getenv("HOME"));
@@ -94,15 +120,16 @@ int main(int argc, char** argv) {
         matrixFile = fopen(argv[argc - 1], "r");
     }
 
-    if (readConfigFile() == NULL) {
+    cJSON* json = readConfigFile();
+    if (json == NULL) {
         printf("nu\n");
         if (createDefaultConfigFile()) {
             printf("A\n");
         } else {
-
             printf("b\n");
         }
     }
+    readPalette(json);
 
     if (p.catalog) {
         scripFile = fopen("matrix/manual.tex", "w");
@@ -120,7 +147,8 @@ int main(int argc, char** argv) {
         exit(EXIT_FAILURE);
     }
 
-    printParameters(p);
+    if (p.debug)
+        printParameters(p);
     pixels = safeMAlloc(p.L * p.L * 3 * sizeof(unsigned char));
     int f = 1, matrixCount = 0;
     while (f) {
@@ -155,8 +183,11 @@ int main(int argc, char** argv) {
         exit(EXIT_FAILURE);
     }
     free(pixels);
-    createGif("matrix");
+    if (p.frameRate > 0) {
+        createGif("matrix");
+    }
     if (p.catalog) {
+
         char command[1024];
 
         snprintf(command, sizeof(command), "cd matrix/ && pdflatex manual.tex t.pdf");
@@ -164,6 +195,9 @@ int main(int argc, char** argv) {
         fprintf(scripFile, "\\end{document}\n");
         fclose(scripFile);
         int result = system(command);
+        if (result != 0) {
+            fprintf(stderr, "Could not finalize catalog. (Maybe a problem with pdflatex?)\n");
+        }
         if (!p.debug) {
             remove("matrix/manual.aux");
             remove("matrix/manual.log");
@@ -216,15 +250,25 @@ void fitLengthSize() {
 }
 
 void getColor(int* r, int* g, int* b, int value) {
-    if (value > 0) {
-        *r = 255;
-        *g = 0;
-        *b = 0;
-    } else {
-        *r = 0;
-        *g = 0;
-        *b = 255;
+    for (int i = 0; i < paletteSize; i++) {
+        if (palette[i].value == value) {
+            *r = palette[i].r;
+            *g = palette[i].g;
+            *b = palette[i].b;
+            return;
+        }
     }
+    if (strcmp("default", p.palette)) {
+        // fprintf(
+        //     stderr,
+        //    "Unable to find color for the value %d on the given matrix, using default values!\n",
+        //   value);
+    }
+
+    setupRandom((unsigned int)(value * 1234567890));
+    *r = randomInt(256);
+    *g = randomInt(256);
+    *b = randomInt(256);
 }
 
 void printPixel(int index, int value) {
@@ -303,10 +347,15 @@ void createGif(const char* directory) {
              "cd \"%s\" && "
              "ffmpeg -y -framerate %d "
              "-i 'matrix_%%04d.png' "
-             "-vf \"format=rgb8,split[s0][s1];[s0]palettegen=max_colors=256[p];[s1][p]paletteuse\" "
+             "-vf \"palettegen=max_colors=256:reserve_transparent=0\" "
+             "palette.png && "
+             "ffmpeg -y -framerate %d "
+             "-i 'matrix_%%04d.png' "
+             "-i palette.png "
+             "-lavfi \"[0:v][1:v]paletteuse=dither=none\" "
              "animation.gif "
              "> /dev/null 2>&1",
-             directory, p.frameRate);
+             directory, p.frameRate, p.frameRate);
 
     int status = system(command);
 
@@ -315,11 +364,16 @@ void createGif(const char* directory) {
     }
 }
 
-char* readConfigFile() {
+cJSON* readConfigFile() {
 
     char filename[PATH_MAX];
+    if (strlen(path) + strlen("/palettes.json") + 1 > sizeof(filename)) {
+        fprintf(stderr, "Path too long\n");
+        return EXIT_FAILURE;
+    }
+
     snprintf(filename, sizeof(filename), "%s/palettes.json", path);
-    FILE* file = fopen(filename, "r");
+    FILE* file = fopen(filename, "rb");
 
     if (file == NULL) {
         return NULL;
@@ -329,53 +383,96 @@ char* readConfigFile() {
     long size = ftell(file);
     rewind(file);
 
-    char* buffer = malloc((size_t)size + 1);
+    char* text = malloc((size_t)size + 1);
 
-    if (buffer == NULL) {
+    if (text == NULL) {
         fclose(file);
         return NULL;
     }
 
-    size_t read = fread(buffer, 1, (size_t)size, file);
-    buffer[read] = '\0';
+    size_t read = fread(text, 1, (size_t)size, file);
+    text[read] = '\0';
 
     fclose(file);
+    cJSON* json = cJSON_Parse(text);
+    free(text);
 
-    return buffer;
+    return json;
 }
 
-int createDefaultConfigFile() {
+int readPalette(cJSON* json) {
+    cJSON* defaultPalette = cJSON_GetObjectItem(json, p.palette);
 
+    if (!cJSON_IsObject(defaultPalette)) {
+        fprintf(stderr, "Invalid palette, using default palette!\n");
+        defaultPalette = cJSON_GetObjectItem(json, "default");
+    }
+
+    if (!cJSON_IsObject(defaultPalette)) {
+        fprintf(stderr, "Default palette corrupted!\n");
+        cJSON_Delete(json);
+        return EXIT_FAILURE;
+    }
+
+    cJSON* item;
+
+    cJSON_ArrayForEach(item, defaultPalette) {
+        int key = atoi(item->string);
+        int color = (int)strtol(item->valuestring + 1, NULL, 16);
+        palette[paletteSize] = createColor(key, color);
+        paletteSize++;
+    }
+    return 0;
+}
+
+int createDefaultConfigFile(void) {
     if (mkdir(path, 0755) != 0 && errno != EEXIST) {
         fprintf(stderr, "Could not create directory '%s'\n", path);
         return EXIT_FAILURE;
     }
 
-    cJSON* json = cJSON_CreateObject();
+    char filename[PATH_MAX];
 
-    cJSON_AddNumberToObject(json, "L", 128);
-    cJSON_AddNumberToObject(json, "fps", 10);
-    cJSON_AddStringToObject(json, "output", "images");
+    if (strlen(path) + strlen("/palettes.json") + 1 > sizeof(filename)) {
+        fprintf(stderr, "Path too long\n");
+        return EXIT_FAILURE;
+    }
+
+    snprintf(filename, sizeof(filename), "%s/palettes.json", path);
+
+    cJSON* json = cJSON_CreateObject();
+    cJSON* defaultPalette = cJSON_CreateObject();
+
+    if (json == NULL || defaultPalette == NULL) {
+        fprintf(stderr, "Could not create JSON objects\n");
+        cJSON_Delete(json);
+        cJSON_Delete(defaultPalette);
+        return EXIT_FAILURE;
+    }
+
+    cJSON_AddStringToObject(defaultPalette, "+1", "#ff0000");
+    cJSON_AddStringToObject(defaultPalette, "-1", "#0000ff");
+
+    cJSON_AddItemToObject(json, "default", defaultPalette);
 
     char* text = cJSON_Print(json);
+    if (text == NULL) {
+        fprintf(stderr, "Could not serialize JSON\n");
+        cJSON_Delete(json);
+        return EXIT_FAILURE;
+    }
 
-    char filename[PATH_MAX];
-    snprintf(filename, sizeof(filename), "%s/palettes.json", path);
     FILE* file = fopen(filename, "w");
-
     if (file == NULL) {
-        fprintf(stderr, "Could not create config.json\n");
-
+        fprintf(stderr, "Could not create '%s'\n", filename);
         free(text);
         cJSON_Delete(json);
-
         return EXIT_FAILURE;
     }
 
     fprintf(file, "%s\n", text);
 
     fclose(file);
-
     free(text);
     cJSON_Delete(json);
 
